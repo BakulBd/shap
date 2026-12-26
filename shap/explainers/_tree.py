@@ -46,6 +46,9 @@ DEPRECATED_APPROX = object()
 # double precision holds exactly for the codes 0 to 52.
 MAX_CATEGORY_CODE = 52
 
+# LightGBM's kZeroThreshold, a float32 literal stored as a double. It reads |x| <= kZeroThreshold as zero.
+LIGHTGBM_ZERO_THRESHOLD = float(np.float32(1e-35))
+
 output_transform_codes = {
     "identity": 0,
     "logistic": 1,
@@ -1066,6 +1069,9 @@ class TreeEnsemble:
     tree_limit: int | None
     num_stacked_models: int
     cat_feature_indices: npt.NDArray[Any] | None
+    # Features whose zeros a LightGBM model reads as missing, or None if its splits disagree on that for a feature.
+    # The default is on the class, so that ensembles pickled without this attribute still work.
+    zero_as_missing_features: tuple[int, ...] | None = ()
     original_model: Any
     children_left: npt.NDArray[np.int32]
     children_right: npt.NDArray[np.int32]
@@ -1731,6 +1737,12 @@ class TreeEnsemble:
             self.num_nodes = np.array([len(t.values) for t in self.trees], dtype=np.int32)
             self.max_depth = np.max([t.max_depth for t in self.trees])
 
+            if self.model_type == "lightgbm":
+                zero_rules = {rule for t in self.trees for rule in t.zero_rules}
+                features = tuple(sorted(feature for feature, is_missing in zero_rules if is_missing))
+                has_conflict = any((feature, False) in zero_rules for feature in features)
+                self.zero_as_missing_features = None if has_conflict else features
+
             # make sure the base offset is a 1D array
             if not hasattr(self.base_offset, "__len__") or len(self.base_offset) == 0:
                 self.base_offset = (np.ones(self.num_outputs) * self.base_offset).astype(self.internal_dtype)
@@ -1834,6 +1846,13 @@ class TreeEnsemble:
             sure that the output of this method is not modified later on.
 
         """
+        if self.zero_as_missing_features is None:
+            raise NotImplementedError(
+                "This LightGBM model has conflicting zero_as_missing settings for the same feature."
+                " SHAP cannot use a single missing-value mask for these splits. You can still compute SHAP values"
+                ' with feature_perturbation="tree_path_dependent" and no background data.'
+            )
+
         # convert dataframes (use to_numpy to handle pandas nullable dtypes like Int64/Float64)
         if isinstance(X, (pd.Series, pd.DataFrame)):
             X = X.to_numpy(dtype=self.input_dtype, na_value=np.nan)
@@ -1848,8 +1867,14 @@ class TreeEnsemble:
             else:
                 X = X.toarray()
 
-        if X.dtype != self.input_dtype:
+        # Copy even when the dtype matches if we need to replace zeros in the input.
+        if X.dtype != self.input_dtype or self.zero_as_missing_features:
             X = X.astype(self.input_dtype)
+
+        # The model sends these zeros in a split's default direction, as the tree algorithms do with NaN
+        for feature in self.zero_as_missing_features:
+            column = X[..., feature]  # a view, also for a single row with one dimension
+            np.copyto(column, np.nan, where=np.abs(column) <= LIGHTGBM_ZERO_THRESHOLD)
         return X
 
     def predict(
@@ -1999,6 +2024,8 @@ class SingleTree:
     values: npt.NDArray[Any]
     node_sample_weight: npt.NDArray[np.float64]
     max_depth: int
+    # (feature, whether 0 is read as missing) for each split, only set for trees from a LightGBM `.dump_model()`
+    zero_rules: set[tuple[int, bool]]
 
     def __init__(
         self,
@@ -2134,6 +2161,7 @@ class SingleTree:
             self.threshold_types = np.zeros_like(self.thresholds, dtype=np.int32)
             self.values = [-2 for _ in range(num_nodes)]  # type: ignore[assignment]
             self.node_sample_weight = np.empty(num_nodes, dtype=np.float64)
+            self.zero_rules = set()
 
             # BFS traversal through the tree structure
             visited, queue = [], [start]
@@ -2166,6 +2194,7 @@ class SingleTree:
                     if isinstance(vertex["threshold"], (int, float)):
                         self.thresholds[vsplit_idx] = vertex["threshold"]
                         self.threshold_types[vsplit_idx] = 0
+                        self.zero_rules.add((vertex["split_feature"], vertex.get("missing_type") == "Zero"))
                     elif isinstance(vertex["threshold"], str):
                         threshold = 0.0
                         categories = [int(x) for x in vertex["threshold"].split("||")]
@@ -2173,6 +2202,7 @@ class SingleTree:
                             threshold += 2 ** (cat - 1)
                         self.thresholds[vsplit_idx] = threshold
                         self.threshold_types[vsplit_idx] = 1  # Indicates that this is a categorical split
+                        self.zero_rules.add((vertex["split_feature"], False))  # 0 is a category, not a missing value
                     else:
                         raise TypeError(f"Threshold type {type(vertex['threshold'])} not supported")
                     self.values[vsplit_idx] = [vertex["internal_value"]]

@@ -517,6 +517,87 @@ def test_lightgbm_sparse_input(n_classes):
     np.testing.assert_allclose(explainer(x_sparse, interactions=True).values, explainer(X, interactions=True).values)
 
 
+@pytest.mark.parametrize("zero_as_missing", [False, True])
+def test_lightgbm_zero_as_missing_predictions(zero_as_missing):
+    """Zeros follow a split's default direction only if the model was trained with zero_as_missing=True."""
+    lightgbm = pytest.importorskip("lightgbm")
+    X = np.tile(np.arange(5.0), 20).reshape(-1, 1)
+    y = np.where((X[:, 0] == 0) | (X[:, 0] > 2), 10.0, 0.0)
+    model = lightgbm.LGBMRegressor(
+        n_estimators=1,
+        num_leaves=2,
+        min_child_samples=1,
+        min_data_in_bin=1,
+        learning_rate=1.0,
+        zero_as_missing=zero_as_missing,
+        n_jobs=1,
+        verbose=-1,
+    ).fit(X, y)
+    booster = lightgbm.Booster(model_str=model.booster_.model_to_string())
+
+    # The bounds of the interval that LightGBM reads as zero are inclusive
+    eps = float(np.float32(1e-35))
+    X_explain = np.array([[0.0], [-0.0], [eps], [-eps], [np.nextafter(eps, 1.0)], [np.nan], [1.0], [4.0]])
+    X_original = X_explain.copy()
+    background = np.array([[0.0], [1.0], [4.0], [0.0]])
+    prediction = booster.predict(X_explain, raw_score=True)
+    # The only split is at 2.5, so a 0 is on the same side as a 4 only if it is read as missing
+    assert np.isclose(prediction[0], prediction[-1]) == zero_as_missing
+
+    expected_value = booster.predict(background, raw_score=True).mean()
+    for convert in [np.asarray, scipy.sparse.csr_matrix]:
+        explainer = shap.TreeExplainer(booster, convert(background))
+        np.testing.assert_allclose(explainer.expected_value, expected_value, atol=1e-6)
+        explanation = explainer(convert(X_explain))
+        np.testing.assert_allclose(explanation.values.sum(axis=1) + explanation.base_values, prediction, atol=1e-6)
+
+    single_row = explainer.shap_values(X_explain[0])
+    np.testing.assert_allclose(single_row.sum() + explainer.expected_value, prediction[0], atol=1e-6)
+    np.testing.assert_array_equal(X_explain, X_original)
+
+
+def test_lightgbm_zero_as_missing_with_categorical_split():
+    """With zero_as_missing=True, SHAP values are exact for zeros in numeric features and for category 0."""
+    lightgbm = pytest.importorskip("lightgbm")
+    X = np.array(list(itertools.product(range(5), range(3))), dtype=float)
+    y = ((X[:, 0] == 0) | (X[:, 0] > 2)) & (X[:, 1] == 0)
+    model = lightgbm.LGBMClassifier(n_estimators=1, num_leaves=3, zero_as_missing=True, n_jobs=1, verbose=-1)
+    model.fit(np.repeat(X, 30, axis=0), np.repeat(y, 30), categorical_feature=[1])
+    booster = model.booster_
+    # The tree has one categorical and one numeric split
+    assert set(booster.trees_to_dataframe()["decision_type"].dropna()) == {"==", "<="}
+
+    predict = functools.partial(booster.predict, raw_score=True)
+    exact = shap.ExactExplainer(predict, shap.maskers.Independent(X))
+    np.testing.assert_allclose(shap.TreeExplainer(model, X)(X).values, exact(X).values, atol=1e-6)
+
+    # Without background data, LightGBM computes the SHAP values, but shap computes the interactions
+    native = booster.predict(X, pred_contrib=True)[:, :-1]
+    interactions = shap.TreeExplainer(model).shap_interaction_values(X)
+    np.testing.assert_allclose(interactions.sum(axis=2), native, atol=1e-6)
+
+
+def test_lightgbm_conflicting_zero_as_missing_is_rejected():
+    """Continued training can make a model read a 0 in one feature both as missing and as an ordinary value."""
+    lightgbm = pytest.importorskip("lightgbm")
+    X = np.tile([-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0, np.nan], 50).reshape(-1, 1)
+    y = np.where((X[:, 0] < -1.5) | (X[:, 0] == 0), -1.0, 1.0)
+    params = {"n_estimators": 1, "num_leaves": 2, "learning_rate": 0.8, "n_jobs": 1, "verbose": -1}
+    first = lightgbm.LGBMRegressor(**params, zero_as_missing=False).fit(X, y)
+    model = lightgbm.LGBMRegressor(**params, zero_as_missing=True).fit(X, -y, init_model=first)
+
+    # The first tree distinguishes zero from NaN. The second treats both as missing.
+    X = X[:8]
+    with pytest.raises(NotImplementedError, match="conflicting zero_as_missing"):
+        shap.TreeExplainer(model, X)
+
+    explainer = shap.TreeExplainer(model)
+    native = model.booster_.predict(X, pred_contrib=True)[:, :-1]
+    np.testing.assert_allclose(explainer.shap_values(X), native)
+    with pytest.raises(NotImplementedError, match="conflicting zero_as_missing"):
+        explainer.shap_interaction_values(X)
+
+
 def test_gpboost():
     gpboost = pytest.importorskip("gpboost")
     # train gpboost model
